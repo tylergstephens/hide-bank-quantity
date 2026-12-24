@@ -23,12 +23,18 @@ import net.runelite.client.util.WildcardMatcher;
 
 @Slf4j
 @PluginDescriptor(
-	name = "Hide Bank Quantity",
-	description = "Hides the quantity numbers on bank items so you can see the item icons",
-	tags = {"bank", "quantity", "stack", "count", "hide", "number"}
+	name = "Hide Item Quantity",
+	description = "Hides the quantity numbers on items in the bank and inventory so you can see the item icons",
+	tags = {"bank", "inventory", "quantity", "stack", "count", "hide", "number"}
 )
 public class HideBankQuantityPlugin extends Plugin
 {
+	// Inventory containers whose item slots are drawn by [clientscript,inventory_drawitem]
+	private static final int[] INVENTORY_CONTAINERS = {
+		InterfaceID.Inventory.ITEMS,
+		InterfaceID.Bankside.ITEMS
+	};
+
 	@Inject
 	private Client client;
 
@@ -47,24 +53,43 @@ public class HideBankQuantityPlugin extends Plugin
 	protected void startUp()
 	{
 		parseItemList();
-		clientThread.invokeLater(() -> updateBank(true));
+		clientThread.invokeLater(this::applyAll);
 	}
 
 	@Override
 	protected void shutDown()
 	{
-		// Put the numbers back if the bank is open when the plugin is turned off
-		clientThread.invokeLater(() -> updateBank(false));
+		// Put the numbers back on anything currently on screen
+		clientThread.invokeLater(this::restoreAll);
 	}
 
 	@Subscribe
 	public void onScriptPostFired(ScriptPostFired event)
 	{
+		int scriptId = event.getScriptId();
+
 		// The bank rebuilds its item widgets (and resets their quantity mode)
-		// every time it opens, scrolls tabs, searches, or items change.
-		if (event.getScriptId() == ScriptID.BANKMAIN_BUILD)
+		// every time it opens, changes tabs, searches, or items change.
+		if (scriptId == ScriptID.BANKMAIN_BUILD)
 		{
-			updateBank(true);
+			if (config.hideBank())
+			{
+				updateBank(true);
+			}
+		}
+		// Each inventory slot is redrawn by this script whenever its item changes
+		else if (scriptId == ScriptID.INVENTORY_DRAWITEM)
+		{
+			if (!config.hideInventory())
+			{
+				return;
+			}
+
+			Widget slot = client.getScriptActiveWidget();
+			if (slot != null && isInventoryContainer(slot.getParentId()))
+			{
+				hideIfMatching(slot);
+			}
 		}
 	}
 
@@ -79,10 +104,28 @@ public class HideBankQuantityPlugin extends Plugin
 		parseItemList();
 		clientThread.invokeLater(() ->
 		{
-			// Restore everything first so items removed from the list get their numbers back
-			updateBank(false);
-			updateBank(true);
+			// Restore everything first so items or areas that were turned off get their numbers back
+			restoreAll();
+			applyAll();
 		});
+	}
+
+	private void applyAll()
+	{
+		if (config.hideBank())
+		{
+			updateBank(true);
+		}
+		if (config.hideInventory())
+		{
+			updateInventory(true);
+		}
+	}
+
+	private void restoreAll()
+	{
+		updateBank(false);
+		updateInventory(false);
 	}
 
 	private void updateBank(boolean hide)
@@ -93,29 +136,79 @@ public class HideBankQuantityPlugin extends Plugin
 			return;
 		}
 
-		Widget[] items = container.getDynamicChildren();
-		if (items == null)
+		for (Widget item : itemSlots(container))
 		{
-			return;
+			if (hide)
+			{
+				hideIfMatching(item);
+			}
+			else if (item.getItemId() > 0 && !item.isHidden())
+			{
+				// The bank shows a number on every item
+				item.setItemQuantityMode(ItemQuantityMode.ALWAYS);
+			}
 		}
+	}
 
-		for (Widget item : items)
+	private void updateInventory(boolean hide)
+	{
+		for (int containerId : INVENTORY_CONTAINERS)
 		{
-			int itemId = item.getItemId();
-			if (itemId <= 0 || item.isHidden())
+			Widget container = client.getWidget(containerId);
+			if (container == null)
 			{
 				continue;
 			}
 
-			if (!hide)
+			for (Widget item : itemSlots(container))
 			{
-				item.setItemQuantityMode(ItemQuantityMode.ALWAYS);
-			}
-			else if (shouldHide(itemId))
-			{
-				item.setItemQuantityMode(ItemQuantityMode.NEVER);
+				if (hide)
+				{
+					hideIfMatching(item);
+				}
+				else if (item.getItemId() > 0)
+				{
+					// The inventory only shows numbers on stackable items
+					item.setItemQuantityMode(ItemQuantityMode.STACKABLE);
+				}
 			}
 		}
+	}
+
+	private void hideIfMatching(Widget item)
+	{
+		int itemId = item.getItemId();
+		if (itemId <= 0 || item.isHidden())
+		{
+			return;
+		}
+
+		if (shouldHide(itemId))
+		{
+			item.setItemQuantityMode(ItemQuantityMode.NEVER);
+		}
+	}
+
+	private static Widget[] itemSlots(Widget container)
+	{
+		Widget[] slots = container.getDynamicChildren();
+		if (slots == null || slots.length == 0)
+		{
+			slots = container.getChildren();
+		}
+		return slots == null ? new Widget[0] : slots;
+	}
+
+	private static boolean isInventoryContainer(int widgetId)
+	{
+		for (int id : INVENTORY_CONTAINERS)
+		{
+			if (id == widgetId)
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private boolean shouldHide(int itemId)
