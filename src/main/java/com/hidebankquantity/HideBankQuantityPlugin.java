@@ -2,11 +2,14 @@ package com.hidebankquantity;
 
 import com.google.inject.Provides;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.ScriptID;
+import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.widgets.ItemQuantityMode;
@@ -29,7 +32,7 @@ import net.runelite.client.util.WildcardMatcher;
 )
 public class HideBankQuantityPlugin extends Plugin
 {
-	// Inventory containers whose item slots are drawn by [clientscript,inventory_drawitem]
+	// Inventory containers: the normal inventory and the inventory shown beside the bank
 	private static final int[] INVENTORY_CONTAINERS = {
 		InterfaceID.Inventory.ITEMS,
 		InterfaceID.Bankside.ITEMS
@@ -49,11 +52,17 @@ public class HideBankQuantityPlugin extends Plugin
 
 	private List<String> itemPatterns = Collections.emptyList();
 
+	// Per-item result of the "Only listed items" filter, so name lookups aren't repeated every frame
+	private final Map<Integer, Boolean> hideCache = new HashMap<>();
+
 	@Override
 	protected void startUp()
 	{
-		parseItemList();
-		clientThread.invokeLater(this::applyAll);
+		clientThread.invokeLater(() ->
+		{
+			parseItemList();
+			applyAll();
+		});
 	}
 
 	@Override
@@ -70,7 +79,9 @@ public class HideBankQuantityPlugin extends Plugin
 
 		// The bank rebuilds its item widgets (and resets their quantity mode)
 		// every time it opens, changes tabs, searches, or items change.
-		if (scriptId == ScriptID.BANKMAIN_BUILD)
+		// Bank Tags layouts (used by Inventory Setups) redraw the items again in
+		// bankmain_finishbuilding, so re-apply after that as well.
+		if (scriptId == ScriptID.BANKMAIN_BUILD || scriptId == ScriptID.BANKMAIN_FINISHBUILDING)
 		{
 			if (config.hideBank())
 			{
@@ -94,6 +105,23 @@ public class HideBankQuantityPlugin extends Plugin
 	}
 
 	@Subscribe
+	public void onBeforeRender(BeforeRender event)
+	{
+		// Some containers are redrawn by scripts other than the ones hooked above (the inventory
+		// beside the bank, Bank Tags / Inventory Setups layouts), which put the numbers back.
+		// Re-check right before each frame so the numbers never flash. Slots that are already
+		// hidden are skipped with a single int comparison, so this stays cheap.
+		if (config.hideBank())
+		{
+			updateBank(true);
+		}
+		if (config.hideInventory())
+		{
+			updateInventory(true);
+		}
+	}
+
+	@Subscribe
 	public void onConfigChanged(ConfigChanged event)
 	{
 		if (!HideBankQuantityConfig.GROUP.equals(event.getGroup()))
@@ -101,9 +129,10 @@ public class HideBankQuantityPlugin extends Plugin
 			return;
 		}
 
-		parseItemList();
+		// Runs on the client thread, where the item cache is also read
 		clientThread.invokeLater(() ->
 		{
+			parseItemList();
 			// Restore everything first so items or areas that were turned off get their numbers back
 			restoreAll();
 			applyAll();
@@ -183,7 +212,7 @@ public class HideBankQuantityPlugin extends Plugin
 			return;
 		}
 
-		if (shouldHide(itemId))
+		if (item.getItemQuantityMode() != ItemQuantityMode.NEVER && shouldHide(itemId))
 		{
 			item.setItemQuantityMode(ItemQuantityMode.NEVER);
 		}
@@ -218,6 +247,11 @@ public class HideBankQuantityPlugin extends Plugin
 			return true;
 		}
 
+		return hideCache.computeIfAbsent(itemId, this::matchesItemList);
+	}
+
+	private boolean matchesItemList(int itemId)
+	{
 		// canonicalize so placeholders and noted items match their normal name
 		String name = itemManager.getItemComposition(itemManager.canonicalize(itemId)).getName();
 		for (String pattern : itemPatterns)
@@ -233,6 +267,7 @@ public class HideBankQuantityPlugin extends Plugin
 	private void parseItemList()
 	{
 		itemPatterns = Text.fromCSV(config.itemList());
+		hideCache.clear();
 	}
 
 	@Provides
